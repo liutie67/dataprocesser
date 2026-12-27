@@ -8,6 +8,7 @@ from threading import Lock
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
+from tqdm import tqdm
 
 from video_crypt.key_manager import load_key
 from video_crypt.utils import string_to_hash
@@ -64,7 +65,7 @@ class DecryptionTargets:
             candidate = path
             if overwrite:
                 if path in self._paths:
-                    print(f"注意：本批次多个文件将覆盖同一目标: {path}")
+                    tqdm.write(f"注意：本批次多个文件将覆盖同一目标: {path}")
             else:
                 stem, ext = os.path.splitext(path)
                 counter = 1
@@ -126,12 +127,12 @@ def _output_path_for_name(input_path, output_dir, original_name, dry_run, overwr
     if overwrite and os.path.exists(path) and os.path.samefile(input_path, path):
         raise ValueError("解密目标与源文件相同，无法覆盖")
     if safe_name != original_name:
-        print(f"文件名调整: {original_name} -> {safe_name}")
+        tqdm.write(f"文件名调整: {original_name} -> {safe_name}")
     if dry_run:
         if output_path != path:
-            print(f"[预检] 目标已存在，将自动改名: {path} -> {output_path}")
+            tqdm.write(f"[预检] 目标已存在，将自动改名: {path} -> {output_path}")
         elif os.path.exists(path):
-            print(f"[预检] 将覆盖已有文件: {path}")
+            tqdm.write(f"[预检] 将覆盖已有文件: {path}")
         check_output_path(output_path)
         check_output_path(_temp_path_for(output_path))
     else:
@@ -159,7 +160,7 @@ def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024, *, dry
         check_output_path(output_path)
         check_output_path(_temp_path_for(output_path))
         if os.path.exists(output_path):
-            print(f"[预检] 将覆盖已有密文: {output_path}")
+            tqdm.write(f"[预检] 将覆盖已有密文: {output_path}")
         return output_path
 
     name_cipher = AES.new(key, AES.MODE_CBC, iv=os.urandom(AES.block_size))
@@ -334,7 +335,7 @@ def _unpad_legacy(data, allow_legacy_unpadded, path):
                 "旧版文件 padding 校验失败，文件可能已损坏；"
                 "仅在确认这是旧版无 padding 文件时开启 allow_legacy_unpadded。"
             ) from exc
-        print(f"旧版无 padding 兼容模式，无法校验完整性: {path}")
+        tqdm.write(f"旧版无 padding 兼容模式，无法校验完整性: {path}")
         return data
 
 
@@ -357,7 +358,7 @@ def _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadd
     original_name = unpad(name_cipher.decrypt(encrypted_name), AES.block_size).decode("utf-8")
 
     if dry_run:
-        print(f"[预检] 旧版格式 (legacy): {fin.name}")
+        tqdm.write(f"[预检] 旧版格式 (legacy): {fin.name}")
     output_path = resolve_path(original_name)
     if dry_run:
         start = fin.tell()

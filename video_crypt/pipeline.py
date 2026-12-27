@@ -1,5 +1,6 @@
 import os
 import shutil
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from tqdm import tqdm
@@ -17,6 +18,18 @@ from video_crypt.crypt import (
 )
 from video_crypt.key_manager import load_key
 from video_crypt.utils import string_to_hash
+
+
+def _ask_folder_action(dir_name):
+    # 暂停进度条重绘。单独输出完整提示行，确保 IDE 控制台在等待输入前显示选项。
+    with tqdm.external_write_mode():
+        print(f"无法解密文件夹名: {dir_name}")
+        while True:
+            print("选择操作 [y=保持原名 / n=跳过 / end=停止解密 / all=全部保持]:", flush=True)
+            choice = input().strip().lower()
+            if choice in ("y", "yes", "n", "no", "end", "all"):
+                return choice
+            print("无效选项，请输入 y/n/end/all")
 
 
 def mediatranscryption(
@@ -99,13 +112,12 @@ def mediatranscryption(
     def record_failure(src_file, error):
         failures.append((src_file, error))
         action = "预检失败" if dry_run else "处理失败，源文件已保留"
-        print(f"\n{action}: {src_file}")
-        print(f"  {type(error).__name__}: {error}")
+        tqdm.write(f"{action}: {src_file}\n  {type(error).__name__}: {error}")
 
     def safe_component(name, label):
         safe_name = sanitize_path_component(name)
         if safe_name != name:
-            print(f"{label}包含当前系统不支持的字符，已改名: {name} -> {safe_name}")
+            tqdm.write(f"{label}包含当前系统不支持的字符，已改名: {name} -> {safe_name}")
         return safe_name
 
     def process_file(src_file, new_root, map_dir):
@@ -165,7 +177,8 @@ def mediatranscryption(
     def walk_error(exc):
         record_failure(exc.filename, exc)
 
-    with tqdm(total=total_tasks, desc="Dry run" if dry_run else "Processing", unit="item") as pbar:
+    with tqdm(total=total_tasks, desc="Dry run" if dry_run else "Processing",
+              unit="item", file=sys.stdout, miniters=1) as pbar:
         for root, dirs, files in os.walk(src_dir, onerror=walk_error):
             if not encrypt:
                 dirs[:] = [d for d in dirs if "@" not in d]
@@ -185,7 +198,7 @@ def mediatranscryption(
                 dir_name = os.path.basename(root)
                 if encrypt:
                     if dry_run and len(dir_name) > 30:
-                        print(f"[预检] 加密文件夹名只保留前 30 个字符: {root}")
+                        tqdm.write(f"[预检] 加密文件夹名只保留前 30 个字符: {root}")
                     try:
                         output_dir_name = encrypt_folder_name(dir_name, key, dry_run=dry_run)
                     except ValueError as exc:
@@ -194,42 +207,24 @@ def mediatranscryption(
                         pbar.update(1)
                         continue
                 else:
-                    skip_this = False
                     try:
                         output_dir_name = safe_component(decrypt_folder_name(dir_name, key), "文件夹名")
                     except Exception as exc:
                         if dry_run:
                             record_failure(root, ValueError(f"无法解密文件夹名，按原名继续预检: {exc}"))
-                            output_dir_name = dir_name
-                        elif keep_all_failed:
-                            print(f"\n无法解密文件夹名，保持原名: {dir_name}")
-                            output_dir_name = dir_name
                         else:
-                            print(f"\n无法解密文件夹名: {dir_name}")
-                            while True:
-                                choice = input(
-                                    "选择操作 [y=保持原名 / n=跳过 / end=停止解密 / all=全部保持]: "
-                                ).strip().lower()
-                                if choice in ("n", "no"):
-                                    skip_this = True
-                                    break
-                                if choice == "end":
-                                    print("用户终止解密")
-                                    return failures
-                                if choice in ("y", "yes"):
-                                    output_dir_name = dir_name
-                                    break
-                                if choice == "all":
-                                    keep_all_failed = True
-                                    output_dir_name = dir_name
-                                    print(f"无法解密文件夹名，保持原名: {dir_name}")
-                                    break
-                                print("无效选项，请输入 y/n/end/all")
-
-                    if skip_this:
-                        dirs[:] = []
-                        pbar.update(1)
-                        continue
+                            choice = "all" if keep_all_failed else _ask_folder_action(dir_name)
+                            if choice in ("n", "no"):
+                                dirs[:] = []
+                                pbar.update(count_valid_tasks(root))
+                                continue
+                            if choice == "end":
+                                tqdm.write("用户终止解密")
+                                return failures
+                            if choice == "all":
+                                keep_all_failed = True
+                                tqdm.write(f"无法解密文件夹名，保持原名: {dir_name}")
+                        output_dir_name = dir_name
 
                 new_root = os.path.join(parent_new, output_dir_name)
 

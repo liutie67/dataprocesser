@@ -196,6 +196,58 @@ class MediaTranscryptionTests(unittest.TestCase):
         self.assertFalse(detached.exists())
         self.assertEqual(len(list(folder.iterdir())), 2)
 
+    def test_folder_prompt_visible_before_input_and_progress_resumes(self):
+        folder = self.src / "23-12-2025-tmp-25"
+        folder.mkdir()
+        for i in range(4):
+            (folder / str(i)).write_bytes(self.legacy(f"{i}.txt", b"x" * 16, padded=False))
+
+        answers = iter(["?", "y"])
+
+        def answer():
+            text = self.log.getvalue()
+            self.assertIn(f"无法解密文件夹名: {folder.name}", text)
+            self.assertTrue(text.endswith("选择操作 [y=保持原名 / n=跳过 / end=停止解密 / all=全部保持]:\n"))
+            return next(answers)
+
+        with patch("builtins.input", side_effect=answer):
+            self.assertFalse(self.process(num_threads=2, allow_legacy_unpadded=True, delete_source=True))
+        text = self.log.getvalue()
+        self.assertIn("无效选项", text)
+        self.assertIn("6/6", text.split("选择操作")[-1])
+        self.assertEqual(len(list((self.dst / folder.name).iterdir())), 4)
+
+    def test_all_keeps_subdirectories_without_prompting_again(self):
+        folder = self.src / "plain" / "nested"
+        folder.mkdir(parents=True)
+        (folder / "file").write_bytes(self.legacy("data.txt", b"data"))
+        with patch("builtins.input", return_value="all") as prompt:
+            self.assertFalse(self.process())
+        prompt.assert_called_once()
+        self.assertEqual((self.dst / "plain" / "nested" / "data.txt").read_bytes(), b"data")
+        self.assertIn("4/4", self.log.getvalue())
+
+    def test_skip_counts_entire_subtree_in_progress(self):
+        folder = self.src / "plain" / "nested"
+        folder.mkdir(parents=True)
+        (folder / "file").write_bytes(self.legacy("data.txt", b"data"))
+        with patch("builtins.input", return_value="n") as prompt:
+            self.assertFalse(self.process())
+        prompt.assert_called_once()
+        self.assertFalse((self.dst / "plain").exists())
+        self.assertIn("4/4", self.log.getvalue())
+
+    def test_end_stops_before_decrypting_folder(self):
+        folder = self.src / "plain"
+        folder.mkdir()
+        source = folder / "file"
+        source.write_bytes(self.legacy("data.txt", b"data"))
+        with patch("builtins.input", return_value="end"):
+            self.assertFalse(self.process(delete_source=True))
+        self.assertIn("用户终止解密", self.log.getvalue())
+        self.assertTrue(source.exists())
+        self.assertFalse((self.dst / "plain").exists())
+
     def test_dry_run_reports_bad_names_without_prompt(self):
         folder = self.src / "plain"
         folder.mkdir()
