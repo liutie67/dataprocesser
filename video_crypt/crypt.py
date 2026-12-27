@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import os
 import uuid
+from pathlib import Path
+from threading import Lock
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
@@ -24,6 +26,8 @@ _WINDOWS_RESERVED_NAMES = {
 
 def sanitize_path_component(name, replacement="_", max_length=240):
     """清理单段路径名称，避免当前系统不支持的文件名字符。"""
+    if name in (".", "..") or "/" in name or "\0" in name:
+        raise ValueError(f"无效的路径名称: {name!r}")
     if os.name != "nt":
         return name or "unnamed"
 
@@ -48,19 +52,27 @@ def sanitize_path_component(name, replacement="_", max_length=240):
     return sanitized
 
 
-def _unique_path(path):
-    """目标路径已存在时，自动追加序号，避免覆盖已有文件。"""
-    if not os.path.exists(path):
-        return path
+class DecryptionTargets:
+    """同一批次共享已分配的路径，预检及并发解密时目标可能还未写入。"""
 
-    folder = os.path.dirname(path)
-    stem, ext = os.path.splitext(os.path.basename(path))
-    counter = 1
-    while True:
-        candidate = os.path.join(folder, f"{stem} ({counter}){ext}")
-        if not os.path.exists(candidate):
+    def __init__(self):
+        self._paths = set()
+        self._lock = Lock()
+
+    def claim(self, path, overwrite):
+        with self._lock:
+            candidate = path
+            if overwrite:
+                if path in self._paths:
+                    print(f"注意：本批次多个文件将覆盖同一目标: {path}")
+            else:
+                stem, ext = os.path.splitext(path)
+                counter = 1
+                while candidate in self._paths or os.path.lexists(candidate):
+                    candidate = f"{stem} ({counter}){ext}"
+                    counter += 1
+            self._paths.add(candidate)
             return candidate
-        counter += 1
 
 
 def _temp_path_for(output_path):
@@ -81,14 +93,53 @@ def _new_file_hmac(key):
     return hmac.new(mac_key, digestmod=hashlib.sha256)
 
 
-def _output_path_for_name(output_dir, original_name):
-    os.makedirs(output_dir, exist_ok=True)
+def check_output_path(path, *, directory=False):
+    """预检尚未创建的目录和文件，检查已有父目录、权限和路径长度。"""
+    target = Path(path).absolute()
+    if not directory and target.is_dir():
+        raise IsADirectoryError(path)
+    parent = target if directory else target.parent
+    while not parent.exists():
+        if parent.is_symlink() or parent == parent.parent:
+            raise FileNotFoundError(parent)
+        parent = parent.parent
+    if not parent.is_dir():
+        raise NotADirectoryError(parent)
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise PermissionError(parent)
+    # 由目标文件系统判断各段是否合法。APFS 的名称长度不能按 UTF-8 字节数判断。
+    for part in target.relative_to(parent).parts:
+        try:
+            os.lstat(parent / part)
+        except FileNotFoundError:
+            pass
+    if hasattr(os, "pathconf"):
+        path_max = os.pathconf(parent, "PC_PATH_MAX")
+        if path_max > 0 and len(os.fsencode(target)) >= path_max:
+            raise ValueError(f"路径过长: {target}")
+
+
+def _output_path_for_name(input_path, output_dir, original_name, dry_run, overwrite, targets):
     safe_name = sanitize_path_component(original_name)
-    output_path = _unique_path(os.path.join(output_dir, safe_name))
-    return output_path, safe_name
+    path = os.path.join(output_dir, safe_name)
+    output_path = targets.claim(path, overwrite)
+    if overwrite and os.path.exists(path) and os.path.samefile(input_path, path):
+        raise ValueError("解密目标与源文件相同，无法覆盖")
+    if safe_name != original_name:
+        print(f"文件名调整: {original_name} -> {safe_name}")
+    if dry_run:
+        if output_path != path:
+            print(f"[预检] 目标已存在，将自动改名: {path} -> {output_path}")
+        elif os.path.exists(path):
+            print(f"[预检] 将覆盖已有文件: {path}")
+        check_output_path(output_path)
+        check_output_path(_temp_path_for(output_path))
+    else:
+        os.makedirs(output_dir, exist_ok=True)
+    return output_path
 
 
-def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024):
+def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024, *, dry_run=False):
     """
     加密文件（包含文件名加密）
     新版 VCF2 结构：[魔数][内容IV][文件名IV][文件名长度][原始大小][加密文件名][加密内容][HMAC]
@@ -96,8 +147,21 @@ def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024):
     :param input_path: 输入文件路径
     :param output_path: 输出加密文件路径
     :param key: 加密密钥（32字节用于AES-256）
+    :param dry_run: 只检查输入、密钥和输出路径，不加密或写入
     """
     original_name = os.path.basename(input_path)
+    if dry_run:
+        if len(key) not in AES.key_size:
+            raise ValueError("无效的 AES 密钥长度")
+        original_name.encode("utf-8")
+        with open(input_path, "rb"):
+            pass
+        check_output_path(output_path)
+        check_output_path(_temp_path_for(output_path))
+        if os.path.exists(output_path):
+            print(f"[预检] 将覆盖已有密文: {output_path}")
+        return output_path
+
     name_cipher = AES.new(key, AES.MODE_CBC, iv=os.urandom(AES.block_size))
     encrypted_name = name_cipher.encrypt(pad(original_name.encode("utf-8"), AES.block_size))
 
@@ -149,7 +213,24 @@ def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024):
         raise
 
 
-def _decrypt_v2_file(fin, input_path, output_dir, key, chunk_size):
+def _verify_mac(fin, file_mac):
+    expected_mac = fin.read(_MAC_SIZE)
+    if len(expected_mac) != _MAC_SIZE:
+        raise ValueError("加密文件缺少 HMAC 校验")
+    if not hmac.compare_digest(file_mac.digest(), expected_mac):
+        raise ValueError("加密文件 HMAC 校验失败，文件可能已损坏")
+
+
+def _last_plain_block(fin, key, content_iv, start, length):
+    """预检只需解密最后一块。CBC 的前一密文块就是该块的 IV。"""
+    if length < AES.block_size or length % AES.block_size:
+        raise ValueError("加密文件内容不完整")
+    fin.seek(start + length - min(length, 2 * AES.block_size))
+    iv = content_iv if length == AES.block_size else fin.read(AES.block_size)
+    return AES.new(key, AES.MODE_CBC, iv=iv).decrypt(fin.read(AES.block_size))
+
+
+def _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run):
     content_iv = fin.read(AES.block_size)
     name_iv = fin.read(AES.block_size)
     name_len_bytes = fin.read(2)
@@ -182,18 +263,32 @@ def _decrypt_v2_file(fin, input_path, output_dir, key, chunk_size):
 
     name_cipher = AES.new(key, AES.MODE_CBC, iv=name_iv)
     original_name = unpad(name_cipher.decrypt(encrypted_name), AES.block_size).decode("utf-8")
-    output_path, safe_name = _output_path_for_name(output_dir, original_name)
-    temp_path = _temp_path_for(output_path)
+    output_path = resolve_path(original_name)
 
     ciphertext_start = fin.tell()
-    ciphertext_len = os.path.getsize(input_path) - ciphertext_start - _MAC_SIZE
+    ciphertext_len = os.fstat(fin.fileno()).st_size - ciphertext_start - _MAC_SIZE
     if ciphertext_len < AES.block_size or ciphertext_len % AES.block_size != 0:
         raise ValueError("加密文件内容不完整")
 
-    content_cipher = AES.new(key, AES.MODE_CBC, iv=content_iv)
     chunk_bytes = _chunk_bytes(chunk_size)
     original_size = int.from_bytes(original_size_bytes, "big")
 
+    if dry_run:
+        remaining = ciphertext_len
+        while remaining:
+            chunk = fin.read(min(chunk_bytes, remaining))
+            if not chunk:
+                raise ValueError("加密文件内容不完整")
+            file_mac.update(chunk)
+            remaining -= len(chunk)
+        _verify_mac(fin, file_mac)
+        last = _last_plain_block(fin, key, content_iv, ciphertext_start, ciphertext_len)
+        if ciphertext_len - AES.block_size + len(unpad(last, AES.block_size)) != original_size:
+            raise ValueError("加密文件大小校验失败，文件可能已损坏")
+        return output_path
+
+    content_cipher = AES.new(key, AES.MODE_CBC, iv=content_iv)
+    temp_path = _temp_path_for(output_path)
     try:
         with open(temp_path, "wb") as fout:
             previous = None
@@ -214,11 +309,7 @@ def _decrypt_v2_file(fin, input_path, output_dir, key, chunk_size):
                 previous = chunk
                 remaining -= len(chunk)
 
-            expected_mac = fin.read(_MAC_SIZE)
-            if len(expected_mac) != _MAC_SIZE:
-                raise ValueError("加密文件缺少 HMAC 校验")
-            if not hmac.compare_digest(file_mac.digest(), expected_mac):
-                raise ValueError("加密文件 HMAC 校验失败，文件可能已损坏")
+            _verify_mac(fin, file_mac)
 
             final = unpad(content_cipher.decrypt(previous), AES.block_size)
             fout.write(final)
@@ -227,8 +318,6 @@ def _decrypt_v2_file(fin, input_path, output_dir, key, chunk_size):
                 raise ValueError("加密文件大小校验失败，文件可能已损坏")
 
         os.replace(temp_path, output_path)
-        if safe_name != original_name:
-            print(f"文件名包含当前系统不支持的字符，已改名: {original_name} -> {safe_name}")
         return output_path
     except Exception:
         if os.path.exists(temp_path):
@@ -236,7 +325,20 @@ def _decrypt_v2_file(fin, input_path, output_dir, key, chunk_size):
         raise
 
 
-def _decrypt_legacy_file(fin, output_dir, key, chunk_size, allow_legacy_unpadded):
+def _unpad_legacy(data, allow_legacy_unpadded, path):
+    try:
+        return unpad(data, AES.block_size)
+    except ValueError as exc:
+        if not allow_legacy_unpadded:
+            raise ValueError(
+                "旧版文件 padding 校验失败，文件可能已损坏；"
+                "仅在确认这是旧版无 padding 文件时开启 allow_legacy_unpadded。"
+            ) from exc
+        print(f"旧版无 padding 兼容模式，无法校验完整性: {path}")
+        return data
+
+
+def _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadded, dry_run):
     content_iv = fin.read(AES.block_size)
     name_iv = fin.read(AES.block_size)
     name_len_bytes = fin.read(2)
@@ -254,8 +356,17 @@ def _decrypt_legacy_file(fin, output_dir, key, chunk_size, allow_legacy_unpadded
     name_cipher = AES.new(key, AES.MODE_CBC, iv=name_iv)
     original_name = unpad(name_cipher.decrypt(encrypted_name), AES.block_size).decode("utf-8")
 
+    if dry_run:
+        print(f"[预检] 旧版格式 (legacy): {fin.name}")
+    output_path = resolve_path(original_name)
+    if dry_run:
+        start = fin.tell()
+        length = os.fstat(fin.fileno()).st_size - start
+        last = _last_plain_block(fin, key, content_iv, start, length)
+        _unpad_legacy(last, allow_legacy_unpadded, fin.name)
+        return output_path
+
     content_cipher = AES.new(key, AES.MODE_CBC, iv=content_iv)
-    output_path, safe_name = _output_path_for_name(output_dir, original_name)
     temp_path = _temp_path_for(output_path)
     chunk_bytes = _chunk_bytes(chunk_size)
 
@@ -269,16 +380,7 @@ def _decrypt_legacy_file(fin, output_dir, key, chunk_size, allow_legacy_unpadded
                 current = fin.read(chunk_bytes)
                 if not current:
                     decrypted = content_cipher.decrypt(previous)
-                    try:
-                        final = unpad(decrypted, AES.block_size)
-                    except ValueError as exc:
-                        if not allow_legacy_unpadded:
-                            raise ValueError(
-                                "旧版文件 padding 校验失败，文件可能已损坏；"
-                                "仅在确认这是旧版无 padding 文件时开启 allow_legacy_unpadded。"
-                            ) from exc
-                        final = decrypted
-                        print("已使用旧版无 padding 兼容模式；输出文件未经过完整性校验。")
+                    final = _unpad_legacy(decrypted, allow_legacy_unpadded, fin.name)
                     fout.write(final)
                     break
 
@@ -286,8 +388,6 @@ def _decrypt_legacy_file(fin, output_dir, key, chunk_size, allow_legacy_unpadded
                 previous = current
 
         os.replace(temp_path, output_path)
-        if safe_name != original_name:
-            print(f"文件名包含当前系统不支持的字符，已改名: {original_name} -> {safe_name}")
         return output_path
     except Exception:
         if os.path.exists(temp_path):
@@ -295,32 +395,40 @@ def _decrypt_legacy_file(fin, output_dir, key, chunk_size, allow_legacy_unpadded
         raise
 
 
-def decrypt_file_with_name(input_path, output_dir, key, chunk_size=1024, allow_legacy_unpadded=False):
-    """解密文件；有 VCF2 魔数时按新版校验格式解密，否则按旧版格式兼容解密。"""
+def decrypt_file_with_name(input_path, output_dir, key, chunk_size=1024, allow_legacy_unpadded=False,
+                           *, dry_run=False, overwrite=True, targets=None):
+    """解密成功后默认覆盖同名文件。overwrite=False 时追加序号。dry_run 只校验并返回预计输出路径。"""
+    if targets is None:
+        targets = DecryptionTargets()
+
+    def resolve_path(original_name):
+        return _output_path_for_name(input_path, output_dir, original_name, dry_run, overwrite, targets)
+
     with open(input_path, "rb") as fin:
         magic = fin.read(len(_FORMAT_MAGIC))
         if magic == _FORMAT_MAGIC:
-            return _decrypt_v2_file(fin, input_path, output_dir, key, chunk_size)
+            return _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run)
 
         fin.seek(0)
-        return _decrypt_legacy_file(fin, output_dir, key, chunk_size, allow_legacy_unpadded)
+        return _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadded, dry_run)
 
 
-def encrypt_folder_name(folder_name, key):
+def encrypt_folder_name(folder_name, key, *, dry_run=False):
     """
     加密文件夹名称（使用随机IV）
     :param key: 32字节AES密钥
     :param folder_name: 要加密的文件夹名
     :return: 固定长度的安全Base64字符串（无等号，特殊字符已替换）
     """
-    iv = os.urandom(AES.block_size)
-    cipher = AES.new(key, AES.MODE_CBC, iv)
-
-    if len(folder_name) > 30:
-        folder_name = folder_name[:30]
-    encrypted = cipher.encrypt(pad(folder_name.encode("utf-8"), AES.block_size))
-
-    combined = iv + encrypted
+    padded = pad(folder_name[:30].encode("utf-8"), AES.block_size)
+    if dry_run:
+        if len(key) not in AES.key_size:
+            raise ValueError("无效的 AES 密钥长度")
+        # 以等长随机数据模拟目录名，预检不执行加密。
+        combined = os.urandom(AES.block_size + len(padded))
+    else:
+        cipher = AES.new(key, AES.MODE_CBC)
+        combined = cipher.iv + cipher.encrypt(padded)
     b64_str = base64.b64encode(combined).decode("utf-8")
     safe_str = b64_str.replace("+", "-").replace("/", "_").rstrip("=")
 

@@ -53,7 +53,7 @@ mediatranscryption(
 | `src_dir` | str | 必填 | 源目录路径 |
 | `dst_dir` | str | 必填 | 目标目录路径 |
 | `encrypt` | bool | `True` | `True`=加密，`False`=解密 |
-| `delete_source` | bool | `False` | 处理完成后是否删除源文件 |
+| `delete_source` | bool | `False` | 逐文件处理成功后删除对应源文件，兼容模式也生效。预检不删除 |
 | `mapping_pictures` | bool | `False` | 为 `True` 时，仅对视频文件生成映射 log，图片文件会复制到映射目录 |
 | `use_multithreading` | bool | `True` | 是否使用多线程处理 |
 | `num_threads` | int | `None` | 线程数，`None` 使用系统默认 |
@@ -66,6 +66,34 @@ mediatranscryption(
 | `previewOnly` | bool | `False` | 仅输出预览图，不输出加密文件 |
 | `detached_prevew` | str | `None` | 将预览图输出到独立目录 |
 | `key_path` | str | `None` | 密钥文件路径，`None` 使用默认位置（包目录下的 `vcrypt.aes`） |
+| `allow_legacy_unpadded` | bool | `False` | 旧版密文的 padding 校验失败时，允许按无填充格式导出 |
+| `dry_run` | bool | `False` | 只读预检，不建目录、不生成输出、不删除源文件 |
+| `overwrite` | bool | `True` | 解密成功后默认替换同名文件，设为 `False` 时自动追加序号。加密行为不变 |
+
+### 预检和重复解密
+
+```python
+from video_crypt import mediatranscryption
+
+failures = mediatranscryption(
+    src_dir="/path/to/encrypted",
+    dst_dir="/path/to/decrypted",
+    key_path="/path/to/mykey.aes",
+    encrypt=False,
+    allow_legacy_unpadded=False,
+    dry_run=True,
+    overwrite=True,
+)
+for path, error in failures:
+    print(path, error)
+```
+
+预检和正式运行都返回失败项列表，每项为 `(路径, 异常)`。预检会报告旧版文件、名称调整和同名冲突。遇到无法解密的目录名，会记录失败并沿用原名继续检查子文件，无需交互。确认结果后将 `dry_run` 改为 `False` 即可正式处理。
+
+- 加密预检检查输入可读性、密钥长度和输出路径，以等长随机名称模拟加密目录。映射和预览只检查路径及相关参数，不实际复制或生成预览。预检不能保证正式运行时的磁盘空间或写入一定成功。
+- 解密预检会还原目录名、文件名并在内存中解密内容末块。VCF2 还会读完整份密文校验 HMAC 和原始大小。
+- 旧版有正常 padding 的文件可以直接解密。旧版没有完整性校验，padding 失败可能源于无填充或文件损坏，末尾恰好符合 padding 也无法可靠识别。只在确认来源后开启兼容模式。**同时开启 `delete_source=True` 会在兼容导出成功后删除源密文。**
+- 批量和单文件解密默认覆盖同名文件，即使内容不同也会覆盖。程序先写同目录临时文件，成功后原子替换目标。多线程处理时需为每个临时文件预留空间。若要保留已有文件，设置 `overwrite=False`，新文件会自动追加序号，如 `文件名 (1).扩展名`。
 
 ### 密钥管理
 
