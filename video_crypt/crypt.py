@@ -3,18 +3,22 @@ import hashlib
 import hmac
 import os
 import uuid
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from tqdm import tqdm
 
 from video_crypt.key_manager import load_key
+from video_crypt.streams import read_blocks
 from video_crypt.utils import string_to_hash
+from video_crypt.vcf3 import MAGIC as V3_MAGIC, VCF3
 
 
-_FORMAT_MAGIC = b"VCF2"
+_V2_MAGIC = b"VCF2"
 _MAC_SIZE = 32
 _ORIGINAL_SIZE_BYTES = 8
 
@@ -140,21 +144,27 @@ def _output_path_for_name(input_path, output_dir, original_name, dry_run, overwr
     return output_path
 
 
-def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024, *, dry_run=False):
-    """
-    加密文件（包含文件名加密）
-    新版 VCF2 结构：[魔数][内容IV][文件名IV][文件名长度][原始大小][加密文件名][加密内容][HMAC]
-    :param chunk_size:
-    :param input_path: 输入文件路径
-    :param output_path: 输出加密文件路径
-    :param key: 加密密钥（32字节用于AES-256）
-    :param dry_run: 只检查输入、密钥和输出路径，不加密或写入
-    """
-    original_name = os.path.basename(input_path)
+@contextmanager
+def _atomic_output(path):
+    """只发布完整文件。异常时保留已有目标，清理本次的私有临时文件。"""
+    temp_path = _temp_path_for(path)
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fout:
+            yield fout
+        os.replace(temp_path, path)
+    except BaseException:
+        Path(temp_path).unlink(missing_ok=True)
+        raise
+
+
+def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024, *, dry_run=False,
+                           prefetch=True):
+    """使用 VCF3 加密文件名和内容。chunk_size 沿用原来的平方字节计法。"""
+    if len(key) not in AES.key_size:
+        raise ValueError("无效的 AES 密钥长度")
+    name = os.path.basename(input_path).encode("utf-8")
     if dry_run:
-        if len(key) not in AES.key_size:
-            raise ValueError("无效的 AES 密钥长度")
-        original_name.encode("utf-8")
         with open(input_path, "rb"):
             pass
         check_output_path(output_path)
@@ -163,55 +173,12 @@ def encrypt_file_with_name(input_path, output_path, key, chunk_size=1024, *, dry
             tqdm.write(f"[预检] 将覆盖已有密文: {output_path}")
         return output_path
 
-    name_cipher = AES.new(key, AES.MODE_CBC, iv=os.urandom(AES.block_size))
-    encrypted_name = name_cipher.encrypt(pad(original_name.encode("utf-8"), AES.block_size))
-
-    content_cipher = AES.new(key, AES.MODE_CBC)
-    content_iv = content_cipher.iv
-    original_size = os.path.getsize(input_path)
-
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    temp_path = _temp_path_for(output_path)
-    chunk_bytes = _chunk_bytes(chunk_size)
-
-    try:
-        with open(input_path, "rb") as fin, open(temp_path, "wb") as fout:
-            header = b"".join(
-                [
-                    _FORMAT_MAGIC,
-                    content_iv,
-                    name_cipher.iv,
-                    len(encrypted_name).to_bytes(2, "big"),
-                    original_size.to_bytes(_ORIGINAL_SIZE_BYTES, "big"),
-                    encrypted_name,
-                ]
-            )
-            file_mac = _new_file_hmac(key)
-            file_mac.update(header)
-            fout.write(header)
-
-            previous = fin.read(chunk_bytes)
-            while True:
-                current = fin.read(chunk_bytes)
-                if not current:
-                    encrypted_chunk = content_cipher.encrypt(pad(previous, AES.block_size))
-                    file_mac.update(encrypted_chunk)
-                    fout.write(encrypted_chunk)
-                    break
-
-                encrypted_chunk = content_cipher.encrypt(previous)
-                file_mac.update(encrypted_chunk)
-                fout.write(encrypted_chunk)
-                previous = current
-
-            fout.write(file_mac.digest())
-
-        os.replace(temp_path, output_path)
-        return output_path
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
+    with _atomic_output(output_path) as fout, open(input_path, "rb") as fin:
+        size = os.fstat(fin.fileno()).st_size
+        stream = VCF3.write_header(fout, key, name, size, _chunk_bytes(chunk_size))
+        stream.process(fin, fout, encrypt=True, prefetch=prefetch)
+    return output_path
 
 
 def _verify_mac(fin, file_mac):
@@ -231,7 +198,7 @@ def _last_plain_block(fin, key, content_iv, start, length):
     return AES.new(key, AES.MODE_CBC, iv=iv).decrypt(fin.read(AES.block_size))
 
 
-def _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run):
+def _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run, prefetch):
     content_iv = fin.read(AES.block_size)
     name_iv = fin.read(AES.block_size)
     name_len_bytes = fin.read(2)
@@ -251,7 +218,7 @@ def _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run):
 
     header = b"".join(
         [
-            _FORMAT_MAGIC,
+            _V2_MAGIC,
             content_iv,
             name_iv,
             name_len_bytes,
@@ -274,56 +241,30 @@ def _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run):
     chunk_bytes = _chunk_bytes(chunk_size)
     original_size = int.from_bytes(original_size_bytes, "big")
 
+    blocks = read_blocks(fin, ciphertext_len, chunk_bytes, prefetch=prefetch)
     if dry_run:
-        remaining = ciphertext_len
-        while remaining:
-            chunk = fin.read(min(chunk_bytes, remaining))
-            if not chunk:
-                raise ValueError("加密文件内容不完整")
-            file_mac.update(chunk)
-            remaining -= len(chunk)
+        with closing(blocks):
+            for chunk, _ in blocks:
+                file_mac.update(chunk)
         _verify_mac(fin, file_mac)
         last = _last_plain_block(fin, key, content_iv, ciphertext_start, ciphertext_len)
         if ciphertext_len - AES.block_size + len(unpad(last, AES.block_size)) != original_size:
             raise ValueError("加密文件大小校验失败，文件可能已损坏")
         return output_path
 
-    content_cipher = AES.new(key, AES.MODE_CBC, iv=content_iv)
-    temp_path = _temp_path_for(output_path)
-    try:
-        with open(temp_path, "wb") as fout:
-            previous = None
-            remaining = ciphertext_len
-            plain_size = 0
-
-            while remaining:
-                to_read = min(chunk_bytes, remaining)
-                chunk = fin.read(to_read)
-                if len(chunk) != to_read:
-                    raise ValueError("加密文件内容不完整")
-                file_mac.update(chunk)
-
-                if previous is not None:
-                    decrypted = content_cipher.decrypt(previous)
-                    fout.write(decrypted)
-                    plain_size += len(decrypted)
-                previous = chunk
-                remaining -= len(chunk)
-
-            _verify_mac(fin, file_mac)
-
-            final = unpad(content_cipher.decrypt(previous), AES.block_size)
-            fout.write(final)
-            plain_size += len(final)
-            if plain_size != original_size:
-                raise ValueError("加密文件大小校验失败，文件可能已损坏")
-
-        os.replace(temp_path, output_path)
-        return output_path
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(content_iv)).decryptor()
+    with _atomic_output(output_path) as fout, closing(blocks):
+        for chunk, last in blocks:
+            file_mac.update(chunk)
+            if last:
+                _verify_mac(fin, file_mac)
+            plain = decryptor.update(chunk)
+            if last:
+                plain = unpad(plain + decryptor.finalize(), AES.block_size)
+            fout.write(plain)
+        if fout.tell() != original_size:
+            raise ValueError("加密文件大小校验失败，文件可能已损坏")
+    return output_path
 
 
 def _unpad_legacy(data, allow_legacy_unpadded, path):
@@ -339,7 +280,7 @@ def _unpad_legacy(data, allow_legacy_unpadded, path):
         return data
 
 
-def _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadded, dry_run):
+def _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadded, dry_run, prefetch):
     content_iv = fin.read(AES.block_size)
     name_iv = fin.read(AES.block_size)
     name_len_bytes = fin.read(2)
@@ -360,44 +301,30 @@ def _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadd
     if dry_run:
         tqdm.write(f"[预检] 旧版格式 (legacy): {fin.name}")
     output_path = resolve_path(original_name)
+    start = fin.tell()
+    length = os.fstat(fin.fileno()).st_size - start
     if dry_run:
-        start = fin.tell()
-        length = os.fstat(fin.fileno()).st_size - start
         last = _last_plain_block(fin, key, content_iv, start, length)
         _unpad_legacy(last, allow_legacy_unpadded, fin.name)
         return output_path
 
-    content_cipher = AES.new(key, AES.MODE_CBC, iv=content_iv)
-    temp_path = _temp_path_for(output_path)
-    chunk_bytes = _chunk_bytes(chunk_size)
-
-    try:
-        with open(temp_path, "wb") as fout:
-            previous = fin.read(chunk_bytes)
-            if not previous:
-                raise ValueError("加密文件内容为空")
-
-            while True:
-                current = fin.read(chunk_bytes)
-                if not current:
-                    decrypted = content_cipher.decrypt(previous)
-                    final = _unpad_legacy(decrypted, allow_legacy_unpadded, fin.name)
-                    fout.write(final)
-                    break
-
-                fout.write(content_cipher.decrypt(previous))
-                previous = current
-
-        os.replace(temp_path, output_path)
-        return output_path
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
+    if length < AES.block_size or length % AES.block_size:
+        raise ValueError("加密文件内容不完整")
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(content_iv)).decryptor()
+    blocks = read_blocks(fin, length, _chunk_bytes(chunk_size), prefetch=prefetch)
+    with _atomic_output(output_path) as fout, closing(blocks):
+        for chunk, last in blocks:
+            plain = decryptor.update(chunk)
+            if last:
+                plain = _unpad_legacy(plain + decryptor.finalize(), allow_legacy_unpadded, fin.name)
+            fout.write(plain)
+        if fin.read(1):
+            raise ValueError("读取期间文件大小发生变化")
+    return output_path
 
 
 def decrypt_file_with_name(input_path, output_dir, key, chunk_size=1024, allow_legacy_unpadded=False,
-                           *, dry_run=False, overwrite=True, targets=None):
+                           *, dry_run=False, overwrite=True, targets=None, prefetch=True):
     """解密成功后默认覆盖同名文件。overwrite=False 时追加序号。dry_run 只校验并返回预计输出路径。"""
     if targets is None:
         targets = DecryptionTargets()
@@ -406,12 +333,18 @@ def decrypt_file_with_name(input_path, output_dir, key, chunk_size=1024, allow_l
         return _output_path_for_name(input_path, output_dir, original_name, dry_run, overwrite, targets)
 
     with open(input_path, "rb") as fin:
-        magic = fin.read(len(_FORMAT_MAGIC))
-        if magic == _FORMAT_MAGIC:
-            return _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run)
+        magic = fin.read(len(_V2_MAGIC))
+        if magic == V3_MAGIC:
+            stream, name = VCF3.read_header(fin, key)
+            output_path = resolve_path(name)
+            with nullcontext() if dry_run else _atomic_output(output_path) as fout:
+                stream.process(fin, fout, encrypt=False, prefetch=prefetch)
+            return output_path
+        if magic == _V2_MAGIC:
+            return _decrypt_v2_file(fin, resolve_path, key, chunk_size, dry_run, prefetch)
 
         fin.seek(0)
-        return _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadded, dry_run)
+        return _decrypt_legacy_file(fin, resolve_path, key, chunk_size, allow_legacy_unpadded, dry_run, prefetch)
 
 
 def encrypt_folder_name(folder_name, key, *, dry_run=False):

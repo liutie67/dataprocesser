@@ -61,7 +61,7 @@ def mediatranscryption(
     :param delete_source: 是否删除源文件
     :param mapping_pictures: 映射时是否复制非视频文件
     :param use_multithreading: 是否使用多线程
-    :param num_threads: 线程数（None=使用默认线程池线程数）
+    :param num_threads: 文件线程数（None=按 CPU 核心数自动选择，最多 4 个）
     :param save_mapping: 是否在平行结构中保存映射（目录名+映射的log文件）
     :param save_preview: 是否在平行结构中保存预览图
     :param rows: 预览图行数
@@ -81,6 +81,8 @@ def mediatranscryption(
     dir_map = {}
     mapping_dir_map = {}
     targets = DecryptionTargets()
+    workers = min(4, os.cpu_count() or 1) if num_threads is None else num_threads
+    prefetch = use_multithreading and workers > 1
 
     # 如果需要保存映射，生成映射目录路径
     mapping_root = dst_dir
@@ -126,7 +128,7 @@ def mediatranscryption(
         if encrypt:
             if not previewOnly:
                 dst_file = os.path.join(new_root, enc_name)
-                encrypt_file_with_name(src_file, dst_file, key, dry_run=dry_run)
+                encrypt_file_with_name(src_file, dst_file, key, dry_run=dry_run, prefetch=prefetch)
         else:
             decrypt_file_with_name(
                 src_file,
@@ -136,6 +138,7 @@ def mediatranscryption(
                 dry_run=dry_run,
                 overwrite=overwrite,
                 targets=targets,
+                prefetch=prefetch,
             )
 
         if save_mapping and map_dir:
@@ -259,7 +262,7 @@ def mediatranscryption(
                 continue
 
             if use_multithreading:
-                with ThreadPoolExecutor(max_workers=num_threads) as executor:
+                with ThreadPoolExecutor(max_workers=workers) as executor:
                     future_to_src = {
                         executor.submit(process_file, src, new_root, map_dir): src
                         for src in visible_files

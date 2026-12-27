@@ -9,6 +9,7 @@ description = "Personal data processor."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=47",
     "ezdxf>=1.4.3",
     "fastapi>=0.116.0",
     "numpy>=2.2.6",
